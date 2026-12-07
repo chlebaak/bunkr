@@ -1,26 +1,261 @@
 @import "tailwindcss";
 
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  --bunkr-bg: #f4f2e8;
+  --bunkr-outer: #e9e6d8;
+  --bunkr-card: #ffffff;
+  --bunkr-olive: #66633b;
+  --bunkr-olive-hover: #565331;
+  --bunkr-sand: #e6e4cc;
+  --bunkr-sand-hover: #dbd8ba;
+  --bunkr-border: #e5e2d3;
+  --bunkr-ink: #1f1e18;
+  --bunkr-muted: #6e6c60;
+  --bunkr-danger: #b63b2a;
+  --bunkr-success: #4a6b36;
+
+  /* Custom motion curves */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 }
 
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+  --color-bunkr-bg: var(--bunkr-bg);
+  --color-bunkr-outer: var(--bunkr-outer);
+  --color-bunkr-card: var(--bunkr-card);
+  --color-bunkr-olive: var(--bunkr-olive);
+  --color-bunkr-olive-hover: var(--bunkr-olive-hover);
+  --color-bunkr-sand: var(--bunkr-sand);
+  --color-bunkr-sand-hover: var(--bunkr-sand-hover);
+  --color-bunkr-border: var(--bunkr-border);
+  --color-bunkr-ink: var(--bunkr-ink);
+  --color-bunkr-muted: var(--bunkr-muted);
+  --color-bunkr-danger: var(--bunkr-danger);
+  --color-bunkr-success: var(--bunkr-success);
+  --font-sans: var(--font-inter), -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
+html,
+body {
+  background-color: var(--bunkr-bg);
+  color: var(--bunkr-ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
+}
+
+@media (min-width: 480px) {
+  body {
+    background-color: var(--bunkr-outer);
   }
 }
 
-body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+/* Reusable surface & control primitives */
+.bunkr-card {
+  background: var(--bunkr-card);
+  border-radius: 20px;
+  box-shadow: 0 2px 12px rgba(72, 68, 44, 0.06);
+}
+
+.bunkr-row-card {
+  background: var(--bunkr-card);
+  border-radius: 16px;
+  box-shadow: 0 1px 6px rgba(72, 68, 44, 0.05);
+}
+
+.bunkr-input {
+  width: 100%;
+  border-radius: 12px;
+  border: 1px solid var(--bunkr-border);
+  background: #ffffff;
+  padding: 0.65rem 0.9rem;
+  font-size: 0.875rem;
+  color: var(--bunkr-ink);
+  outline: none;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.bunkr-input:focus {
+  border-color: var(--bunkr-olive);
+  box-shadow: 0 0 0 3px rgba(102, 99, 59, 0.12);
+}
+
+.bunkr-input:disabled {
+  background: rgba(244, 242, 232, 0.6);
+  color: var(--bunkr-muted);
+}
+
+.bunkr-btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  border-radius: 16px;
+  background: var(--bunkr-olive);
+  padding: 0.85rem 1rem;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  color: #ffffff;
+  transition: transform 140ms var(--ease-out), background-color 150ms ease, opacity 150ms ease;
+}
+
+.bunkr-btn-primary:active:not(:disabled) {
+  transform: scale(0.975);
+}
+
+.bunkr-btn-primary:disabled {
+  opacity: 0.55;
+}
+
+.bunkr-btn-secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  border-radius: 16px;
+  background: var(--bunkr-sand);
+  padding: 0.85rem 1rem;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  color: var(--bunkr-olive);
+  transition: transform 140ms var(--ease-out), background-color 150ms ease, opacity 150ms ease;
+}
+
+.bunkr-btn-secondary:active:not(:disabled) {
+  transform: scale(0.975);
+}
+
+.bunkr-btn-secondary:disabled {
+  opacity: 0.55;
+}
+
+.bunkr-press {
+  transition: transform 140ms var(--ease-out), background-color 150ms ease, color 150ms ease;
+}
+
+.bunkr-press:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .bunkr-btn-primary:hover:not(:disabled) {
+    background: var(--bunkr-olive-hover);
+  }
+  .bunkr-btn-secondary:hover:not(:disabled) {
+    background: var(--bunkr-sand-hover);
+  }
+}
+
+.safe-bottom {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+/* Lightweight GPU-only animations */
+@keyframes pageEnter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes itemEnter {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes backdropIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes sheetUp {
+  from {
+    opacity: 0;
+    transform: translateY(28px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes dialogIn {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes checkPop {
+  0% {
+    transform: scale(0.86);
+  }
+  60% {
+    transform: scale(1.08);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.animate-page-enter {
+  animation: pageEnter 180ms var(--ease-out) both;
+}
+
+.animate-item-enter {
+  animation: itemEnter 190ms var(--ease-out) both;
+}
+
+.animate-backdrop-in {
+  animation: backdropIn 160ms ease-out both;
+}
+
+.animate-sheet-up {
+  animation: sheetUp 240ms var(--ease-drawer) both;
+}
+
+@media (min-width: 640px) {
+  .animate-sheet-up {
+    animation: dialogIn 200ms var(--ease-out) both;
+  }
+}
+
+.animate-check-pop {
+  animation: checkPop 200ms var(--ease-out);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-page-enter,
+  .animate-item-enter,
+  .animate-sheet-up {
+    animation: backdropIn 140ms ease both;
+  }
+
+  .animate-check-pop {
+    animation: none;
+  }
+
+  .bunkr-btn-primary:active,
+  .bunkr-btn-secondary:active,
+  .bunkr-press:active {
+    transform: none;
+  }
 }
