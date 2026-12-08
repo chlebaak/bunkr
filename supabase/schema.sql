@@ -27,9 +27,23 @@ create table if not exists public.profiles (
   created_at timestamptz not null default now()
 );
 
+create table if not exists public.task_templates (
+  id uuid primary key default gen_random_uuid(),
+  flat_id uuid not null references public.flats(id) on delete cascade,
+  title text not null,
+  description text,
+  points integer not null default 3 check (points between 1 and 50),
+  recurrence text not null check (recurrence in ('weekly', 'monthly')),
+  start_week date not null,
+  active boolean not null default true,
+  created_by uuid references public.profiles(id) on delete set null,
+  created_at timestamptz not null default now()
+);
+
 create table if not exists public.tasks (
   id uuid primary key default gen_random_uuid(),
   flat_id uuid not null references public.flats(id) on delete cascade,
+  template_id uuid references public.task_templates(id) on delete set null,
   assignee_id uuid references public.profiles(id) on delete set null,
   title text not null,
   description text,
@@ -38,6 +52,7 @@ create table if not exists public.tasks (
   recurrence text not null default 'weekly' check (recurrence in ('once', 'weekly', 'monthly')),
   completed boolean not null default false,
   completed_at timestamptz,
+  skipped boolean not null default false,
   created_by uuid references public.profiles(id) on delete set null,
   created_at timestamptz not null default now()
 );
@@ -76,6 +91,7 @@ create table if not exists public.payments (
   from_user_id uuid not null references public.profiles(id) on delete cascade,
   to_user_id uuid not null references public.profiles(id) on delete cascade,
   amount numeric(10, 2) not null check (amount > 0),
+  status text not null default 'confirmed' check (status in ('pending', 'confirmed')),
   created_at timestamptz not null default now()
 );
 
@@ -88,7 +104,11 @@ create table if not exists public.rules (
 );
 
 create index if not exists idx_profiles_flat_id on public.profiles(flat_id);
+create index if not exists idx_task_templates_flat_active on public.task_templates(flat_id, active);
 create index if not exists idx_tasks_flat_week on public.tasks(flat_id, week_start);
+create unique index if not exists idx_tasks_template_week_unique
+  on public.tasks(template_id, week_start)
+  where template_id is not null;
 create index if not exists idx_shopping_flat on public.shopping_items(flat_id, bought);
 create index if not exists idx_expenses_flat on public.expenses(flat_id, expense_date desc);
 create index if not exists idx_expense_shares_expense on public.expense_shares(expense_id);
@@ -123,7 +143,7 @@ create trigger on_auth_user_created
   for each row execute function public.handle_new_user();
 
 -- ----------------------------------------------------------------------------
--- 3. RLS Helpers & Flat Management RPCs
+-- 3. RLS Helpers & RPC Functions
 -- ----------------------------------------------------------------------------
 
 create or replace function public.current_user_flat_id()
@@ -278,12 +298,73 @@ begin
 end;
 $$;
 
+create or replace function public.ensure_week_tasks(p_week_start date)
+returns setof public.tasks
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_flat_id uuid := public.current_user_flat_id();
+begin
+  if v_flat_id is null then
+    return;
+  end if;
+
+  return query
+  insert into public.tasks (
+    flat_id,
+    template_id,
+    title,
+    description,
+    points,
+    week_start,
+    recurrence,
+    assignee_id,
+    completed,
+    skipped,
+    created_by
+  )
+  select
+    t.flat_id,
+    t.id,
+    t.title,
+    t.description,
+    t.points,
+    p_week_start,
+    t.recurrence,
+    null,
+    false,
+    false,
+    t.created_by
+  from public.task_templates t
+  where t.flat_id = v_flat_id
+    and t.active = true
+    and t.start_week <= p_week_start
+    and (
+      t.recurrence = 'weekly'
+      or (
+        t.recurrence = 'monthly'
+        and mod(((p_week_start - t.start_week) / 7)::int, 4) = 0
+      )
+    )
+    and not exists (
+      select 1 from public.tasks existing
+      where existing.template_id = t.id
+        and existing.week_start = p_week_start
+    )
+  on conflict (template_id, week_start) where template_id is not null do nothing
+  returning *;
+end;
+$$;
+
 -- ----------------------------------------------------------------------------
 -- 4. Row Level Security (RLS)
 -- ----------------------------------------------------------------------------
 
 alter table public.flats enable row level security;
 alter table public.profiles enable row level security;
+alter table public.task_templates enable row level security;
 alter table public.tasks enable row level security;
 alter table public.shopping_items enable row level security;
 alter table public.expenses enable row level security;
@@ -315,6 +396,12 @@ create policy "Uživatel upravuje vlastní profil"
   using (id = auth.uid())
   with check (id = auth.uid());
 
+drop policy if exists "Členové spravují šablony úkolů bytu" on public.task_templates;
+create policy "Členové spravují šablony úkolů bytu"
+  on public.task_templates for all
+  using (flat_id = public.current_user_flat_id())
+  with check (flat_id = public.current_user_flat_id());
+
 drop policy if exists "Členové spravují úkoly bytu" on public.tasks;
 create policy "Členové spravují úkoly bytu"
   on public.tasks for all
@@ -327,22 +414,47 @@ create policy "Členové spravují nákupy bytu"
   using (flat_id = public.current_user_flat_id())
   with check (flat_id = public.current_user_flat_id());
 
-drop policy if exists "Členové spravují výdaje bytu" on public.expenses;
-create policy "Členové spravují výdaje bytu"
-  on public.expenses for all
-  using (flat_id = public.current_user_flat_id())
+drop policy if exists "Členové čtou výdaje bytu" on public.expenses;
+create policy "Členové čtou výdaje bytu"
+  on public.expenses for select
+  using (flat_id = public.current_user_flat_id());
+
+drop policy if exists "Členové přidávají výdaje bytu" on public.expenses;
+create policy "Členové přidávají výdaje bytu"
+  on public.expenses for insert
   with check (flat_id = public.current_user_flat_id());
 
-drop policy if exists "Členové spravují podíly výdajů bytu" on public.expense_shares;
-create policy "Členové spravují podíly výdajů bytu"
-  on public.expense_shares for all
+drop policy if exists "Autor nebo vlastník upravuje výdaj" on public.expenses;
+create policy "Autor nebo vlastník upravuje výdaj"
+  on public.expenses for update
+  using (
+    flat_id = public.current_user_flat_id()
+    and (paid_by = auth.uid() or public.is_current_user_owner())
+  )
+  with check (flat_id = public.current_user_flat_id());
+
+drop policy if exists "Autor nebo vlastník maže výdaj" on public.expenses;
+create policy "Autor nebo vlastník maže výdaj"
+  on public.expenses for delete
+  using (
+    flat_id = public.current_user_flat_id()
+    and (paid_by = auth.uid() or public.is_current_user_owner())
+  );
+
+drop policy if exists "Členové čtou podíly výdajů bytu" on public.expense_shares;
+create policy "Členové čtou podíly výdajů bytu"
+  on public.expense_shares for select
   using (
     exists (
       select 1 from public.expenses e
       where e.id = expense_shares.expense_id
         and e.flat_id = public.current_user_flat_id()
     )
-  )
+  );
+
+drop policy if exists "Členové přidávají podíly výdajů bytu" on public.expense_shares;
+create policy "Členové přidávají podíly výdajů bytu"
+  on public.expense_shares for insert
   with check (
     exists (
       select 1 from public.expenses e
@@ -351,11 +463,67 @@ create policy "Členové spravují podíly výdajů bytu"
     )
   );
 
-drop policy if exists "Členové spravují platby bytu" on public.payments;
-create policy "Členové spravují platby bytu"
-  on public.payments for all
-  using (flat_id = public.current_user_flat_id())
+drop policy if exists "Autor nebo vlastník upravuje podíly výdaje" on public.expense_shares;
+create policy "Autor nebo vlastník upravuje podíly výdaje"
+  on public.expense_shares for update
+  using (
+    exists (
+      select 1 from public.expenses e
+      where e.id = expense_shares.expense_id
+        and e.flat_id = public.current_user_flat_id()
+        and (e.paid_by = auth.uid() or public.is_current_user_owner())
+    )
+  );
+
+drop policy if exists "Autor nebo vlastník maže podíly výdaje" on public.expense_shares;
+create policy "Autor nebo vlastník maže podíly výdaje"
+  on public.expense_shares for delete
+  using (
+    exists (
+      select 1 from public.expenses e
+      where e.id = expense_shares.expense_id
+        and e.flat_id = public.current_user_flat_id()
+        and (e.paid_by = auth.uid() or public.is_current_user_owner())
+    )
+  );
+
+drop policy if exists "Členové čtou platby bytu" on public.payments;
+create policy "Členové čtou platby bytu"
+  on public.payments for select
+  using (flat_id = public.current_user_flat_id());
+
+drop policy if exists "Členové zakládají platby dle role" on public.payments;
+create policy "Členové zakládají platby dle role"
+  on public.payments for insert
+  with check (
+    flat_id = public.current_user_flat_id()
+    and from_user_id <> to_user_id
+    and (
+      (from_user_id = auth.uid() and status = 'pending')
+      or (to_user_id = auth.uid() and status = 'confirmed')
+    )
+  );
+
+drop policy if exists "Příjemce nebo vlastník potvrzuje platbu" on public.payments;
+create policy "Příjemce nebo vlastník potvrzuje platbu"
+  on public.payments for update
+  using (
+    flat_id = public.current_user_flat_id()
+    and (to_user_id = auth.uid() or public.is_current_user_owner())
+  )
   with check (flat_id = public.current_user_flat_id());
+
+drop policy if exists "Oprávněný člen maže platbu" on public.payments;
+create policy "Oprávněný člen maže platbu"
+  on public.payments for delete
+  using (
+    flat_id = public.current_user_flat_id()
+    and (
+      to_user_id = auth.uid()
+      or public.is_current_user_owner()
+      or (from_user_id = auth.uid() and status = 'pending')
+    )
+  );
 
 drop policy if exists "Členové čtou pravidla bytu" on public.rules;
 create policy "Členové čtou pravidla bytu"
@@ -382,18 +550,15 @@ create policy "Vlastník maže pravidla bytu"
 -- ----------------------------------------------------------------------------
 
 do $$
+declare
+  t text;
 begin
-  if not exists (
-    select 1 from pg_publication_tables
-    where pubname = 'supabase_realtime' and tablename = 'shopping_items'
-  ) then
-    alter publication supabase_realtime add table public.shopping_items;
-  end if;
-
-  if not exists (
-    select 1 from pg_publication_tables
-    where pubname = 'supabase_realtime' and tablename = 'tasks'
-  ) then
-    alter publication supabase_realtime add table public.tasks;
-  end if;
+  foreach t in array array['shopping_items', 'tasks', 'task_templates', 'expenses', 'payments'] loop
+    if not exists (
+      select 1 from pg_publication_tables
+      where pubname = 'supabase_realtime' and tablename = t
+    ) then
+      execute format('alter publication supabase_realtime add table public.%I', t);
+    end if;
+  end loop;
 end $$;

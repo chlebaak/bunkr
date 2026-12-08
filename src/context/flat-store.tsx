@@ -23,6 +23,7 @@ import type {
   ShoppingItem,
   Task,
   TaskRecurrence,
+  TaskTemplate,
 } from "@/types/database";
 
 /** Výsledek mutační operace v klientském store. */
@@ -41,6 +42,14 @@ export interface CreateTaskInput {
   weekStart: string;
 }
 
+/** Vstup pro úpravu existujícího úkolu. */
+export interface UpdateTaskInput {
+  title: string;
+  description?: string;
+  points: number;
+  assigneeId: string | null;
+}
+
 /** Vstup pro zápis nového společného výdaje. */
 export interface AddExpenseInput {
   description: string;
@@ -49,23 +58,39 @@ export interface AddExpenseInput {
   splitAmong: string[];
 }
 
+/** Vstup pro zápis vyrovnávací platby. */
+export interface RecordPaymentInput {
+  fromUserId: string;
+  toUserId: string;
+  amount: number;
+}
+
 interface FlatStoreValue extends InitialFlatData {
   /** Obnoví kompletní data bytu na pozadí ze Supabase. */
   refreshAll: () => Promise<void>;
+  /** Dogeneruje chybějící opakované úkoly pro daný týden (pondělí `YYYY-MM-DD`). */
+  ensureWeekTasks: (weekStart: string) => Promise<void>;
   /** Přepne splnění úkolu (povoleno jen pro vlastní úkoly). */
   toggleTask: (taskId: string) => Promise<MutationResult>;
-  /** Přidá nový úkol do bytu. */
+  /** Přiřadí volný úkol aktuálnímu uživateli. */
+  claimTask: (taskId: string) => Promise<MutationResult>;
+  /** Vrátí vlastní nesplněný úkol zpět mezi volné. */
+  unclaimTask: (taskId: string) => Promise<MutationResult>;
+  /** Přidá nový úkol (u týdenního/měsíčního založí i opakovanou šablonu). */
   createTask: (input: CreateTaskInput) => Promise<MutationResult>;
-  /** Smaže úkol podle ID. */
-  deleteTask: (taskId: string) => Promise<MutationResult>;
+  /** Upraví název, popis, body nebo přiřazení úkolu. */
+  updateTask: (
+    taskId: string,
+    input: UpdateTaskInput
+  ) => Promise<MutationResult>;
+  /** Smaže úkol pouze pro tento týden (`single`) nebo zruší i budoucí opakování (`series`). */
+  deleteTask: (
+    taskId: string,
+    scope?: "single" | "series"
+  ) => Promise<MutationResult>;
   /** Uloží změny v přiřazení úkolů z plánovače týdne. */
   saveWeekPlan: (
     assignments: Array<{ taskId: string; assigneeId: string | null }>
-  ) => Promise<MutationResult>;
-  /** Zkopíruje týdenní opakované úkoly do dalšího týdne. */
-  copyWeeklyTasks: (
-    fromWeekStart: string,
-    toWeekStart: string
   ) => Promise<MutationResult>;
   /** Přidá položku do nákupního seznamu. */
   addShoppingItem: (
@@ -83,10 +108,14 @@ interface FlatStoreValue extends InitialFlatData {
   clearBoughtItems: () => Promise<MutationResult>;
   /** Zapíše výdaj a rozdělí ho rovnoměrně mezi vybrané členy. */
   addExpense: (input: AddExpenseInput) => Promise<MutationResult>;
-  /** Odstraní výdaj a jeho podíly. */
+  /** Odstraní výdaj (povoleno jen tomu, kdo ho zaplatil, nebo vlastníkovi). */
   deleteExpense: (expenseId: string) => Promise<MutationResult>;
-  /** Zaznamená vyrovnávací platbu jinému členovi. */
-  settleDebt: (toUserId: string, amount: number) => Promise<MutationResult>;
+  /** Zaznamená platbu: odesílatel vytváří `pending`, příjemce rovnou `confirmed`. */
+  recordPayment: (input: RecordPaymentInput) => Promise<MutationResult>;
+  /** Potvrdí čekající platbu (příjemce nebo vlastník). */
+  confirmPayment: (paymentId: string) => Promise<MutationResult>;
+  /** Zruší, zamítne nebo stornuje platbu podle oprávnění uživatele. */
+  deletePayment: (paymentId: string) => Promise<MutationResult>;
   /** Přidá nové pravidlo bytu (vlastník). */
   addRule: (content: string) => Promise<MutationResult>;
   /** Smaže pravidlo bytu (vlastník). */
@@ -132,7 +161,18 @@ export function FlatStoreProvider({
   const [rules, setRules] = useState<Rule[]>(initialData.rules);
 
   const lastSyncRef = useRef<number>(0);
+  const ensuredWeeksRef = useRef<Set<string>>(new Set());
   const flatId = flat.id;
+
+  const refreshExpenses = useCallback(async () => {
+    const { data } = await supabase
+      .from("expenses")
+      .select("*, expense_shares(*)")
+      .eq("flat_id", flatId)
+      .order("created_at", { ascending: false })
+      .returns<Expense[]>();
+    if (data) setExpenses(data);
+  }, [flatId, supabase]);
 
   const refreshAll = useCallback(async () => {
     const [
@@ -191,7 +231,7 @@ export function FlatStoreProvider({
       const me = nextMembers.find((m) => m.id === userId);
       if (me) setProfile(me);
     }
-    if (nextTasks) setTasks(nextTasks);
+    if (nextTasks) setTasks(nextTasks.filter((t) => !t.skipped));
     if (nextShopping) setShoppingItems(nextShopping);
     if (nextExpenses) setExpenses(nextExpenses);
     if (nextPayments) setPayments(nextPayments);
@@ -199,9 +239,33 @@ export function FlatStoreProvider({
     lastSyncRef.current = Date.now();
   }, [flatId, supabase, userId]);
 
-  // Jeden společný Realtime kanál pro úkoly a nákupy + tichá synchronizace při návratu do okna
+  const ensureWeekTasks = useCallback(
+    async (weekStart: string) => {
+      if (ensuredWeeksRef.current.has(weekStart)) return;
+      ensuredWeeksRef.current.add(weekStart);
+
+      const { data, error } = await supabase.rpc("ensure_week_tasks", {
+        p_week_start: weekStart,
+      });
+
+      if (error || !Array.isArray(data) || data.length === 0) return;
+
+      const created = (data as Task[]).filter((t) => !t.skipped);
+      if (created.length === 0) return;
+
+      setTasks((prev) => {
+        const existing = new Set(prev.map((t) => t.id));
+        const additions = created.filter((t) => !existing.has(t.id));
+        return additions.length > 0 ? [...prev, ...additions] : prev;
+      });
+    },
+    [supabase]
+  );
+
+  // Realtime synchronizace úkolů, nákupů, výdajů a plateb + tichá synchronizace při návratu do okna
   useEffect(() => {
     lastSyncRef.current = Date.now();
+
     const channel = supabase
       .channel(`flat-sync-${flatId}`)
       .on(
@@ -242,18 +306,60 @@ export function FlatStoreProvider({
         (payload) => {
           if (payload.eventType === "INSERT") {
             const row = payload.new as Task;
+            if (row.skipped) return;
             setTasks((prev) =>
               prev.some((t) => t.id === row.id) ? prev : [...prev, row]
             );
           } else if (payload.eventType === "UPDATE") {
             const row = payload.new as Task;
-            setTasks((prev) => prev.map((t) => (t.id === row.id ? row : t)));
+            if (row.skipped) {
+              setTasks((prev) => prev.filter((t) => t.id !== row.id));
+            } else {
+              setTasks((prev) => prev.map((t) => (t.id === row.id ? row : t)));
+            }
           } else if (payload.eventType === "DELETE") {
             const oldId = (payload.old as { id?: string }).id;
             if (oldId) {
               setTasks((prev) => prev.filter((t) => t.id !== oldId));
             }
           }
+        }
+      )
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "payments",
+          filter: `flat_id=eq.${flatId}`,
+        },
+        (payload) => {
+          if (payload.eventType === "INSERT") {
+            const row = payload.new as Payment;
+            setPayments((prev) =>
+              prev.some((p) => p.id === row.id) ? prev : [row, ...prev]
+            );
+          } else if (payload.eventType === "UPDATE") {
+            const row = payload.new as Payment;
+            setPayments((prev) => prev.map((p) => (p.id === row.id ? row : p)));
+          } else if (payload.eventType === "DELETE") {
+            const oldId = (payload.old as { id?: string }).id;
+            if (oldId) {
+              setPayments((prev) => prev.filter((p) => p.id !== oldId));
+            }
+          }
+        }
+      )
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "expenses",
+          filter: `flat_id=eq.${flatId}`,
+        },
+        () => {
+          void refreshExpenses();
         }
       )
       .subscribe();
@@ -273,7 +379,7 @@ export function FlatStoreProvider({
       document.removeEventListener("visibilitychange", handleVisibility);
       void supabase.removeChannel(channel);
     };
-  }, [flatId, refreshAll, supabase]);
+  }, [flatId, refreshAll, refreshExpenses, supabase]);
 
   // --- ÚKOLY ---
 
@@ -309,18 +415,103 @@ export function FlatStoreProvider({
     [supabase, tasks, userId]
   );
 
+  const claimTask = useCallback(
+    async (taskId: string): Promise<MutationResult> => {
+      const target = tasks.find((t) => t.id === taskId);
+      if (!target) return { error: "Úkol nebyl nalezen." };
+      if (target.assignee_id && target.assignee_id !== userId) {
+        return { error: "Tento úkol si už vzal někdo jiný." };
+      }
+
+      setTasks((prev) =>
+        prev.map((t) =>
+          t.id === taskId ? { ...t, assignee_id: userId } : t
+        )
+      );
+
+      const { error } = await supabase
+        .from("tasks")
+        .update({ assignee_id: userId })
+        .eq("id", taskId)
+        .eq("flat_id", flatId);
+
+      if (error) {
+        setTasks((prev) => prev.map((t) => (t.id === taskId ? target : t)));
+        return { error: error.message };
+      }
+      return { ok: true };
+    },
+    [flatId, supabase, tasks, userId]
+  );
+
+  const unclaimTask = useCallback(
+    async (taskId: string): Promise<MutationResult> => {
+      const target = tasks.find((t) => t.id === taskId);
+      if (!target || target.assignee_id !== userId) {
+        return { error: "Vrátit můžeš jen svůj úkol." };
+      }
+      if (target.completed) {
+        return { error: "Splněný úkol nejde vrátit. Nejdřív ho odškrtni." };
+      }
+
+      setTasks((prev) =>
+        prev.map((t) => (t.id === taskId ? { ...t, assignee_id: null } : t))
+      );
+
+      const { error } = await supabase
+        .from("tasks")
+        .update({ assignee_id: null })
+        .eq("id", taskId)
+        .eq("flat_id", flatId);
+
+      if (error) {
+        setTasks((prev) => prev.map((t) => (t.id === taskId ? target : t)));
+        return { error: error.message };
+      }
+      return { ok: true };
+    },
+    [flatId, supabase, tasks, userId]
+  );
+
   const createTask = useCallback(
     async (input: CreateTaskInput): Promise<MutationResult> => {
       const title = input.title.trim();
       if (!title) return { error: "Zadej název úkolu." };
 
+      const description = input.description?.trim() || null;
       const points = Math.min(50, Math.max(1, Math.round(input.points) || 3));
+      let templateId: string | null = null;
+
+      if (input.recurrence === "weekly" || input.recurrence === "monthly") {
+        const { data: tpl, error: tplError } = await supabase
+          .from("task_templates")
+          .insert({
+            flat_id: flatId,
+            title,
+            description,
+            points,
+            recurrence: input.recurrence,
+            start_week: input.weekStart,
+            active: true,
+            created_by: userId,
+          })
+          .select("*")
+          .single<TaskTemplate>();
+
+        if (!tplError && tpl) {
+          templateId = tpl.id;
+          // Umožní budoucím týdnům dogenerovat nově přidanou šablonu
+          ensuredWeeksRef.current.clear();
+        }
+      }
+
       const { data, error } = await supabase
         .from("tasks")
         .insert({
           flat_id: flatId,
+          template_id: templateId,
           title,
-          description: input.description?.trim() || null,
+          description,
           points,
           recurrence: input.recurrence,
           assignee_id: input.assigneeId || null,
@@ -342,10 +533,133 @@ export function FlatStoreProvider({
     [flatId, supabase, userId]
   );
 
+  const updateTask = useCallback(
+    async (
+      taskId: string,
+      input: UpdateTaskInput
+    ): Promise<MutationResult> => {
+      const target = tasks.find((t) => t.id === taskId);
+      if (!target) return { error: "Úkol nebyl nalezen." };
+
+      const title = input.title.trim();
+      if (!title) return { error: "Název úkolu nesmí být prázdný." };
+
+      const description = input.description?.trim() || null;
+      const points = Math.min(50, Math.max(1, Math.round(input.points) || 3));
+      const assigneeId = input.assigneeId || null;
+      const resetCompletion =
+        assigneeId !== target.assignee_id && target.completed;
+
+      const updated: Task = {
+        ...target,
+        title,
+        description,
+        points,
+        assignee_id: assigneeId,
+        completed: resetCompletion ? false : target.completed,
+        completed_at: resetCompletion ? null : target.completed_at,
+      };
+
+      setTasks((prev) => prev.map((t) => (t.id === taskId ? updated : t)));
+
+      const { error } = await supabase
+        .from("tasks")
+        .update({
+          title,
+          description,
+          points,
+          assignee_id: assigneeId,
+          completed: updated.completed,
+          completed_at: updated.completed_at,
+        })
+        .eq("id", taskId)
+        .eq("flat_id", flatId);
+
+      if (error) {
+        setTasks((prev) => prev.map((t) => (t.id === taskId ? target : t)));
+        return { error: error.message };
+      }
+
+      if (target.template_id) {
+        await supabase
+          .from("task_templates")
+          .update({ title, description, points })
+          .eq("id", target.template_id)
+          .eq("flat_id", flatId);
+      }
+
+      return { ok: true };
+    },
+    [flatId, supabase, tasks]
+  );
+
   const deleteTask = useCallback(
-    async (taskId: string): Promise<MutationResult> => {
+    async (
+      taskId: string,
+      scope: "single" | "series" = "single"
+    ): Promise<MutationResult> => {
+      const target = tasks.find((t) => t.id === taskId);
+      if (!target) return { ok: true };
+
       const snapshot = tasks;
+
+      if (scope === "series" && target.template_id) {
+        setTasks((prev) =>
+          prev.filter(
+            (t) =>
+              t.id !== taskId &&
+              !(
+                t.template_id === target.template_id &&
+                t.week_start > target.week_start &&
+                !t.completed
+              )
+          )
+        );
+
+        const [tplRes, curRes, futRes] = await Promise.all([
+          supabase
+            .from("task_templates")
+            .update({ active: false })
+            .eq("id", target.template_id)
+            .eq("flat_id", flatId),
+          supabase
+            .from("tasks")
+            .update({ skipped: true })
+            .eq("id", taskId)
+            .eq("flat_id", flatId),
+          supabase
+            .from("tasks")
+            .delete()
+            .eq("template_id", target.template_id)
+            .eq("flat_id", flatId)
+            .gt("week_start", target.week_start)
+            .eq("completed", false),
+        ]);
+
+        const firstErr = tplRes.error ?? curRes.error ?? futRes.error;
+        if (firstErr) {
+          setTasks(snapshot);
+          return { error: firstErr.message };
+        }
+        return { ok: true };
+      }
+
       setTasks((prev) => prev.filter((t) => t.id !== taskId));
+
+      // Opakovaný úkol označíme jako přeskočený, aby se v tomto týdnu znovu nevygeneroval
+      if (target.template_id) {
+        const { error } = await supabase
+          .from("tasks")
+          .update({ skipped: true })
+          .eq("id", taskId)
+          .eq("flat_id", flatId);
+
+        if (error) {
+          setTasks(snapshot);
+          return { error: error.message };
+        }
+        return { ok: true };
+      }
 
       const { error } = await supabase
         .from("tasks")
@@ -399,49 +713,6 @@ export function FlatStoreProvider({
       return { ok: true };
     },
     [flatId, supabase, tasks]
-  );
-
-  const copyWeeklyTasks = useCallback(
-    async (
-      fromWeekStart: string,
-      toWeekStart: string
-    ): Promise<MutationResult> => {
-      const source = tasks.filter(
-        (t) => t.week_start === fromWeekStart && t.recurrence === "weekly"
-      );
-      if (source.length === 0) {
-        return { error: "V tomto týdnu nejsou žádné opakované týdenní úkoly." };
-      }
-
-      const rows = source.map((t) => ({
-        flat_id: flatId,
-        title: t.title,
-        description: t.description,
-        points: t.points,
-        recurrence: t.recurrence,
-        week_start: toWeekStart,
-        assignee_id: null,
-        completed: false,
-        created_by: userId,
-      }));
-
-      const { data, error } = await supabase
-        .from("tasks")
-        .insert(rows)
-        .select("*")
-        .returns<Task[]>();
-
-      if (error || !data) {
-        return { error: error?.message ?? "Nepodařilo se zkopírovat úkoly." };
-      }
-
-      setTasks((prev) => {
-        const existingIds = new Set(prev.map((t) => t.id));
-        return [...prev, ...data.filter((t) => !existingIds.has(t.id))];
-      });
-      return { ok: true };
-    },
-    [flatId, supabase, tasks, userId]
   );
 
   // --- NÁKUPY ---
@@ -587,7 +858,10 @@ export function FlatStoreProvider({
         return { error: shareError?.message ?? "Nepodařilo se uložit podíly." };
       }
 
-      setExpenses((prev) => [{ ...expense, expense_shares: shares }, ...prev]);
+      setExpenses((prev) => {
+        const filtered = prev.filter((e) => e.id !== expense.id);
+        return [{ ...expense, expense_shares: shares }, ...filtered];
+      });
       return { ok: true };
     },
     [flatId, supabase]
@@ -595,6 +869,15 @@ export function FlatStoreProvider({
 
   const deleteExpense = useCallback(
     async (expenseId: string): Promise<MutationResult> => {
+      const target = expenses.find((e) => e.id === expenseId);
+      if (!target) return { ok: true };
+
+      if (target.paid_by !== userId && profile.role !== "owner") {
+        return {
+          error: "Smazat výdaj může jen ten, kdo ho zaplatil, nebo vlastník bytu.",
+        };
+      }
+
       const snapshot = expenses;
       setExpenses((prev) => prev.filter((e) => e.id !== expenseId));
 
@@ -610,25 +893,29 @@ export function FlatStoreProvider({
       }
       return { ok: true };
     },
-    [expenses, flatId, supabase]
+    [expenses, flatId, profile.role, supabase, userId]
   );
 
-  const settleDebt = useCallback(
-    async (toUserId: string, amount: number): Promise<MutationResult> => {
-      if (!toUserId || toUserId === userId) {
-        return { error: "Vyber spolubydlícího, kterému platbu posíláš." };
+  const recordPayment = useCallback(
+    async (input: RecordPaymentInput): Promise<MutationResult> => {
+      if (!input.fromUserId || !input.toUserId || input.fromUserId === input.toUserId) {
+        return { error: "Vyber platného spolubydlícího." };
       }
-      if (!Number.isFinite(amount) || amount <= 0) {
+      if (!Number.isFinite(input.amount) || input.amount <= 0) {
         return { error: "Zadej částku větší než 0." };
       }
+
+      const isCreditorRecording = input.toUserId === userId;
+      const status = isCreditorRecording ? "confirmed" : "pending";
 
       const { data, error } = await supabase
         .from("payments")
         .insert({
           flat_id: flatId,
-          from_user_id: userId,
-          to_user_id: toUserId,
-          amount: Math.round(amount * 100) / 100,
+          from_user_id: input.fromUserId,
+          to_user_id: input.toUserId,
+          amount: Math.round(input.amount * 100) / 100,
+          status,
         })
         .select("*")
         .single<Payment>();
@@ -637,10 +924,76 @@ export function FlatStoreProvider({
         return { error: error?.message ?? "Nepodařilo se uložit platbu." };
       }
 
-      setPayments((prev) => [data, ...prev]);
+      setPayments((prev) =>
+        prev.some((p) => p.id === data.id) ? prev : [data, ...prev]
+      );
       return { ok: true };
     },
     [flatId, supabase, userId]
+  );
+
+  const confirmPayment = useCallback(
+    async (paymentId: string): Promise<MutationResult> => {
+      const target = payments.find((p) => p.id === paymentId);
+      if (!target) return { ok: true };
+
+      if (target.to_user_id !== userId && profile.role !== "owner") {
+        return { error: "Platbu může potvrdit pouze příjemce nebo vlastník bytu." };
+      }
+
+      setPayments((prev) =>
+        prev.map((p) =>
+          p.id === paymentId ? { ...p, status: "confirmed" } : p
+        )
+      );
+
+      const { error } = await supabase
+        .from("payments")
+        .update({ status: "confirmed" })
+        .eq("id", paymentId)
+        .eq("flat_id", flatId);
+
+      if (error) {
+        setPayments((prev) =>
+          prev.map((p) => (p.id === paymentId ? target : p))
+        );
+        return { error: error.message };
+      }
+      return { ok: true };
+    },
+    [flatId, payments, profile.role, supabase, userId]
+  );
+
+  const deletePayment = useCallback(
+    async (paymentId: string): Promise<MutationResult> => {
+      const target = payments.find((p) => p.id === paymentId);
+      if (!target) return { ok: true };
+
+      const canDelete =
+        target.to_user_id === userId ||
+        profile.role === "owner" ||
+        (target.from_user_id === userId && target.status === "pending");
+
+      if (!canDelete) {
+        return { error: "Nemáš oprávnění smazat tuto platbu." };
+      }
+
+      const snapshot = payments;
+      setPayments((prev) => prev.filter((p) => p.id !== paymentId));
+
+      const { error } = await supabase
+        .from("payments")
+        .delete()
+        .eq("id", paymentId)
+        .eq("flat_id", flatId);
+
+      if (error) {
+        setPayments(snapshot);
+        return { error: error.message };
+      }
+      return { ok: true };
+    },
+    [flatId, payments, profile.role, supabase, userId]
   );
 
   // --- VÍCE (PRAVIDLA, ČLENOVÉ, PROFIL, BYT) ---
@@ -793,18 +1146,23 @@ export function FlatStoreProvider({
       payments,
       rules,
       refreshAll,
+      ensureWeekTasks,
       toggleTask,
+      claimTask,
+      unclaimTask,
       createTask,
+      updateTask,
       deleteTask,
       saveWeekPlan,
-      copyWeeklyTasks,
       addShoppingItem,
       toggleShoppingItem,
       deleteShoppingItem,
       clearBoughtItems,
       addExpense,
       deleteExpense,
-      settleDebt,
+      recordPayment,
+      confirmPayment,
+      deletePayment,
       addRule,
       deleteRule,
       kickMember,
@@ -824,18 +1182,23 @@ export function FlatStoreProvider({
       payments,
       rules,
       refreshAll,
+      ensureWeekTasks,
       toggleTask,
+      claimTask,
+      unclaimTask,
       createTask,
+      updateTask,
       deleteTask,
       saveWeekPlan,
-      copyWeeklyTasks,
       addShoppingItem,
       toggleShoppingItem,
       deleteShoppingItem,
       clearBoughtItems,
       addExpense,
       deleteExpense,
-      settleDebt,
+      recordPayment,
+      confirmPayment,
+      deletePayment,
       addRule,
       deleteRule,
       kickMember,

@@ -1,7 +1,7 @@
 "use client";
 
-import { useMemo, useState, type FormEvent } from "react";
-import { Check, Copy, Plus } from "lucide-react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { Check, Plus } from "lucide-react";
 import { useFlatStore } from "@/context/flat-store";
 import { useAppRouter } from "@/context/router";
 import {
@@ -15,26 +15,28 @@ import type { Task } from "@/types/database";
 
 /**
  * Obrazovka výběru a rozebírání úkolů na příští týden.
+ * Automaticky dogeneruje opakované týdenní úkoly a hlídá férové rozdělení bodů.
  */
 export function TasksPlanView() {
-  const { userId, members, tasks, createTask, saveWeekPlan, copyWeeklyTasks } =
-    useFlatStore();
+  const {
+    userId,
+    members,
+    tasks,
+    ensureWeekTasks,
+    createTask,
+    saveWeekPlan,
+  } = useFlatStore();
   const { navigate } = useAppRouter();
 
-  const currentWeekStart = getWeekStart(0);
   const nextWeekStart = getWeekStart(1);
 
-  const nextWeekTasks = useMemo(
-    () => tasks.filter((t) => t.week_start === nextWeekStart),
-    [nextWeekStart, tasks]
-  );
+  useEffect(() => {
+    void ensureWeekTasks(nextWeekStart);
+  }, [ensureWeekTasks, nextWeekStart]);
 
-  const hasCurrentWeekRecurring = useMemo(
-    () =>
-      tasks.some(
-        (t) => t.week_start === currentWeekStart && t.recurrence === "weekly"
-      ),
-    [currentWeekStart, tasks]
+  const nextWeekTasks = useMemo(
+    () => tasks.filter((t) => !t.skipped && t.week_start === nextWeekStart),
+    [nextWeekStart, tasks]
   );
 
   const [draft, setDraft] = useState<Record<string, string | null>>({});
@@ -63,6 +65,7 @@ export function TasksPlanView() {
     0
   );
   const avgPerPerson = members.length > 0 ? totalPoints / members.length : 0;
+  const meetsFairShare = avgPerPerson > 0 && myPoints >= avgPerPerson;
 
   const handleSave = async () => {
     setSaving(true);
@@ -76,14 +79,6 @@ export function TasksPlanView() {
 
     if (res.error) setError(res.error);
     else navigate("/tasks?week=1");
-  };
-
-  const handleCopy = async () => {
-    setSaving(true);
-    setError(null);
-    const res = await copyWeeklyTasks(currentWeekStart, nextWeekStart);
-    setSaving(false);
-    if (res.error) setError(res.error);
   };
 
   const handleCreate = async (event: FormEvent<HTMLFormElement>) => {
@@ -135,8 +130,13 @@ export function TasksPlanView() {
         <div className="bunkr-row-card mb-4 space-y-1.5 px-4 py-3.5 text-sm">
           <div className="flex items-center justify-between">
             <span className="text-bunkr-muted">Tvoje body</span>
-            <span className="font-semibold text-bunkr-ink">
+            <span className="flex items-center gap-2 font-semibold text-bunkr-ink">
               {formatPoints(myPoints)}
+              {meetsFairShare ? (
+                <span className="rounded-full bg-bunkr-success/12 px-2 py-0.5 text-[11px] font-semibold text-bunkr-success">
+                  Fér podíl
+                </span>
+              ) : null}
             </span>
           </div>
           <div className="flex items-center justify-between">
@@ -159,19 +159,9 @@ export function TasksPlanView() {
               Na příští týden zatím nejsou žádné úkoly.
             </p>
             <p className="mt-1 text-xs text-bunkr-muted">
-              Zkopíruj opakované úkoly z tohoto týdne, nebo přidej nové tlačítkem +.
+              Přidej týdenní úkoly tlačítkem + nahoře. Další týdny se pak budou
+              generovat automaticky.
             </p>
-            {hasCurrentWeekRecurring ? (
-              <button
-                type="button"
-                disabled={saving}
-                onClick={() => void handleCopy()}
-                className="bunkr-btn-secondary mt-4 px-4 py-2.5 text-sm"
-              >
-                <Copy className="h-4 w-4" />
-                Zkopírovat týdenní úkoly
-              </button>
-            ) : null}
           </div>
         ) : (
           <ul className="space-y-2.5">
@@ -238,7 +228,7 @@ export function TasksPlanView() {
       <SheetModal
         open={showAdd}
         onClose={() => setShowAdd(false)}
-        title="Nový úkol na příští týden"
+        title="Nový týdenní úkol"
       >
         <form onSubmit={handleCreate} className="space-y-3.5">
           <div>

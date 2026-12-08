@@ -1,6 +1,7 @@
 import { cache } from "react";
 import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
+import { getWeekStart } from "@/lib/dates";
 import type {
   Expense,
   Flat,
@@ -37,8 +38,8 @@ export const getAuthUser = cache(async () => {
 });
 
 /**
- * Ověří přihlášení uživatele a v jednom paralelním dotazu načte všechna data jeho bytu.
- * Nepřihlášené uživatele přesměruje na `/login`, uživatele bez bytu na `/onboarding`.
+ * Ověří přihlášení uživatele, dogeneruje opakované úkoly pro aktuální a příští týden
+ * a v jednom paralelním dotazu načte všechna data jeho bytu.
  */
 export const getInitialFlatData = cache(async (): Promise<InitialFlatData> => {
   const user = await getAuthUser();
@@ -58,6 +59,12 @@ export const getInitialFlatData = cache(async (): Promise<InitialFlatData> => {
   }
 
   const flatId = profile.flat_id;
+
+  // Materialize recurring tasks for current & next week before reading tasks
+  await Promise.all([
+    supabase.rpc("ensure_week_tasks", { p_week_start: getWeekStart(0) }),
+    supabase.rpc("ensure_week_tasks", { p_week_start: getWeekStart(1) }),
+  ]);
 
   const [
     { data: flat },
@@ -118,7 +125,7 @@ export const getInitialFlatData = cache(async (): Promise<InitialFlatData> => {
     profile,
     flat,
     members: members ?? [profile],
-    tasks: tasks ?? [],
+    tasks: (tasks ?? []).filter((t) => !t.skipped),
     shoppingItems: shoppingItems ?? [],
     expenses: expenses ?? [],
     payments: payments ?? [],

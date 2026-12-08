@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo } from "react";
-import { ChevronRight } from "lucide-react";
+import { ChevronRight, Clock } from "lucide-react";
 import { useFlatStore } from "@/context/flat-store";
 import { AppLink } from "@/context/router";
 import { calculateFinanceSummary } from "@/lib/finance";
@@ -10,6 +10,7 @@ import {
   formatCzk,
   formatPoints,
   getWeekStart,
+  pluralizeCs,
 } from "@/lib/dates";
 import { Avatar } from "@/components/avatar";
 import { CheckCircle, TabHeader } from "@/components/ui";
@@ -36,8 +37,10 @@ export function HomeView() {
   const myTasks = useMemo(
     () =>
       tasks
-        .filter((t) => t.week_start === currentWeek && t.assignee_id === userId)
-        .sort((a, b) => Number(b.completed) - Number(a.completed)),
+        .filter(
+          (t) => !t.skipped && t.week_start === currentWeek && t.assignee_id === userId
+        )
+        .sort((a, b) => Number(a.completed) - Number(b.completed)),
     [currentWeek, tasks, userId]
   );
 
@@ -58,13 +61,16 @@ export function HomeView() {
         text: `${memberNameById[exp.paid_by] ?? "Někdo"} zapsal/a výdaj ${formatCzk(Number(exp.amount))}`,
         at: exp.created_at,
       })),
-      ...payments.slice(0, 3).map((pay) => ({
-        id: `pay-${pay.id}`,
-        text: `${memberNameById[pay.from_user_id] ?? "Někdo"} vyrovnal/a ${formatCzk(Number(pay.amount))} → ${memberNameById[pay.to_user_id] ?? "někomu"}`,
-        at: pay.created_at,
-      })),
+      ...payments
+        .filter((p) => (p.status ?? "confirmed") === "confirmed")
+        .slice(0, 3)
+        .map((pay) => ({
+          id: `pay-${pay.id}`,
+          text: `${memberNameById[pay.from_user_id] ?? "Někdo"} vyrovnal/a ${formatCzk(Number(pay.amount))} → ${memberNameById[pay.to_user_id] ?? "někomu"}`,
+          at: pay.created_at,
+        })),
       ...tasks
-        .filter((t) => t.completed && t.completed_at)
+        .filter((t) => !t.skipped && t.completed && t.completed_at)
         .sort((a, b) => (b.completed_at ?? "").localeCompare(a.completed_at ?? ""))
         .slice(0, 4)
         .map((task) => ({
@@ -126,7 +132,9 @@ export function HomeView() {
                     <CheckCircle checked={task.completed} />
                     <span
                       className={`text-[15px] transition-colors duration-150 ${
-                        task.completed ? "text-bunkr-muted" : "text-bunkr-ink"
+                        task.completed
+                          ? "text-bunkr-muted line-through"
+                          : "text-bunkr-ink"
                       }`}
                     >
                       {task.title}
@@ -156,18 +164,37 @@ export function HomeView() {
           </div>
 
           {finance.myBalance < 0 ? (
-            <p className="mb-4 text-[17px] font-bold text-bunkr-danger">
+            <p className="mb-3 text-[17px] font-bold text-bunkr-danger">
               Celkem dlužíš: {formatCzk(Math.abs(finance.myBalance))}
             </p>
           ) : finance.myBalance > 0 ? (
-            <p className="mb-4 text-[17px] font-bold text-bunkr-success">
+            <p className="mb-3 text-[17px] font-bold text-bunkr-success">
               Celkem ti dluží: {formatCzk(finance.myBalance)}
             </p>
           ) : (
-            <p className="mb-4 text-[15px] font-semibold text-bunkr-olive">
+            <p className="mb-3 text-[15px] font-semibold text-bunkr-olive">
               Všechny dluhy máš vyrovnané
             </p>
           )}
+
+          {finance.pendingIncoming.length > 0 ? (
+            <AppLink
+              href="/finance"
+              className="mb-3 flex items-center justify-between rounded-xl bg-bunkr-bg px-3 py-2 text-xs font-semibold text-bunkr-olive"
+            >
+              <span className="flex items-center gap-1.5">
+                <Clock className="h-3.5 w-3.5" />
+                {pluralizeCs(
+                  finance.pendingIncoming.length,
+                  "platba čeká",
+                  "platby čekají",
+                  "plateb čeká"
+                )}{" "}
+                na potvrzení
+              </span>
+              <ChevronRight className="h-3.5 w-3.5" />
+            </AppLink>
+          ) : null}
 
           <AppLink href="/finance?add=1" className="bunkr-btn-secondary w-full">
             Přidat výdaj

@@ -4,6 +4,9 @@ export type MemberRole = "owner" | "member";
 /** Interval opakování domácího úkolu. */
 export type TaskRecurrence = "once" | "weekly" | "monthly";
 
+/** Stav vyrovnávací platby mezi spolubydlícími. */
+export type PaymentStatus = "pending" | "confirmed";
+
 /** Záznam sdíleného bytu. */
 export interface Flat {
   id: string;
@@ -25,10 +28,25 @@ export interface Profile {
   created_at: string;
 }
 
+/** Šablona opakovaného úkolu generující týdenní nebo měsíční instance. */
+export interface TaskTemplate {
+  id: string;
+  flat_id: string;
+  title: string;
+  description: string | null;
+  points: number;
+  recurrence: "weekly" | "monthly";
+  start_week: string;
+  active: boolean;
+  created_by: string | null;
+  created_at: string;
+}
+
 /** Domácí úkol přiřazený k vybranému týdnu. */
 export interface Task {
   id: string;
   flat_id: string;
+  template_id?: string | null;
   assignee_id: string | null;
   title: string;
   description: string | null;
@@ -37,6 +55,7 @@ export interface Task {
   recurrence: TaskRecurrence;
   completed: boolean;
   completed_at: string | null;
+  skipped?: boolean;
   created_by: string | null;
   created_at: string;
 }
@@ -80,6 +99,7 @@ export interface Payment {
   from_user_id: string;
   to_user_id: string;
   amount: number;
+  status?: PaymentStatus;
   created_at: string;
 }
 

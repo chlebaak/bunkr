@@ -7,23 +7,25 @@ export interface DebtTransfer {
   amount: number;
 }
 
-/** Souhrnný výsledek výpočtu bilancí a vzájemných dluhů v bytě. */
+/** Souhrnný výsledek výpočtu bilancí, vzájemných dluhů a nepotvrzených plateb. */
 export interface FinanceSummary {
   balances: Record<string, number>;
   transfers: DebtTransfer[];
   myBalance: number;
   myTransfers: DebtTransfer[];
+  otherTransfers: DebtTransfer[];
+  pendingIncoming: Payment[];
+  pendingOutgoing: Payment[];
 }
 
 /**
  * Spočítá čistý zůstatek každého člena a zjednodušený seznam vyrovnání (kdo komu kolik dluží).
- * Kladná bilance znamená přeplatek (ostatní dluží uživateli), záporná bilance znamená dluh.
+ * Do bilance vstupují pouze potvrzené platby (`status !== "pending"`).
  *
  * @param members Seznam členů bytu.
  * @param expenses Výdaje včetně jejich podílů (`expense_shares`).
  * @param payments Zaznamenané vyrovnávací platby.
  * @param currentUserId ID aktuálně přihlášeného uživatele.
- * @returns Bilance všech členů a minimální sada převodů k vyrovnání.
  */
 export function calculateFinanceSummary(
   members: Profile[],
@@ -36,7 +38,8 @@ export function calculateFinanceSummary(
   );
 
   for (const exp of expenses) {
-    balances[exp.paid_by] = (balances[exp.paid_by] ?? 0) + (Number(exp.amount) || 0);
+    balances[exp.paid_by] =
+      (balances[exp.paid_by] ?? 0) + (Number(exp.amount) || 0);
 
     for (const share of exp.expense_shares ?? []) {
       balances[share.debtor_id] =
@@ -44,7 +47,17 @@ export function calculateFinanceSummary(
     }
   }
 
+  const pendingIncoming: Payment[] = [];
+  const pendingOutgoing: Payment[] = [];
+
   for (const pay of payments) {
+    const status = pay.status ?? "confirmed";
+    if (status === "pending") {
+      if (pay.to_user_id === currentUserId) pendingIncoming.push(pay);
+      else if (pay.from_user_id === currentUserId) pendingOutgoing.push(pay);
+      continue;
+    }
+
     const amount = Number(pay.amount) || 0;
     balances[pay.from_user_id] = (balances[pay.from_user_id] ?? 0) + amount;
     balances[pay.to_user_id] = (balances[pay.to_user_id] ?? 0) - amount;
@@ -89,12 +102,20 @@ export function calculateFinanceSummary(
     if (creditor.amount < 0.5) j++;
   }
 
+  const myTransfers = transfers.filter(
+    (t) => t.fromUserId === currentUserId || t.toUserId === currentUserId
+  );
+  const otherTransfers = transfers.filter(
+    (t) => t.fromUserId !== currentUserId && t.toUserId !== currentUserId
+  );
+
   return {
     balances,
     transfers,
     myBalance: Math.round(balances[currentUserId] ?? 0),
-    myTransfers: transfers.filter(
-      (t) => t.fromUserId === currentUserId || t.toUserId === currentUserId
-    ),
+    myTransfers,
+    otherTransfers,
+    pendingIncoming,
+    pendingOutgoing,
   };
 }

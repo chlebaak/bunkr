@@ -2,99 +2,177 @@
 
 import { useMemo, useState } from "react";
 import { useFlatStore } from "@/context/flat-store";
-import { formatPoints, getMonthRange, getWeekStart } from "@/lib/dates";
+import {
+  formatPoints,
+  getMonthRange,
+  getWeekStart,
+  pluralizeCs,
+} from "@/lib/dates";
 import { SubpageHeader } from "@/components/ui";
 
+type PointsPeriod = "week" | "month" | "all";
+
+interface MemberScore {
+  completedPoints: number;
+  assignedPoints: number;
+  completedTasks: number;
+  assignedTasks: number;
+}
+
+const PERIOD_META: Record<
+  PointsPeriod,
+  { index: number; label: string; heading: string }
+> = {
+  week: { index: 0, label: "Týden", heading: "Tento týden" },
+  month: { index: 1, label: "Měsíc", heading: "Tento měsíc" },
+  all: { index: 2, label: "Celkem", heading: "Za celou dobu" },
+};
+
 /**
- * Statistika přidělených bodů členů bytu s plynulým přepínáním mezi týdnem a měsícem.
+ * Statistika splněných a přidělených bodů členů bytu s dvouvrstvým progress barem.
+ * Body se započítávají až po splnění úkolu (při odkliknutí se ihned odečtou).
  */
 export function TasksPointsView() {
   const { userId, members, tasks } = useFlatStore();
-  const [period, setPeriod] = useState<"week" | "month">("week");
+  const [period, setPeriod] = useState<PointsPeriod>("week");
 
   const currentWeek = getWeekStart(0);
   const { start: monthStart, end: monthEnd } = getMonthRange();
 
-  const { weeklyPoints, monthlyPoints } = useMemo(() => {
-    const weekTotals: Record<string, number> = {};
-    const monthTotals: Record<string, number> = {};
+  const scoreByMember = useMemo(() => {
+    const map: Record<string, MemberScore> = {};
+    for (const m of members) {
+      map[m.id] = {
+        completedPoints: 0,
+        assignedPoints: 0,
+        completedTasks: 0,
+        assignedTasks: 0,
+      };
+    }
 
     for (const task of tasks) {
-      if (!task.assignee_id) continue;
-      if (task.week_start === currentWeek) {
-        weekTotals[task.assignee_id] =
-          (weekTotals[task.assignee_id] ?? 0) + task.points;
-      }
-      if (task.week_start >= monthStart && task.week_start <= monthEnd) {
-        monthTotals[task.assignee_id] =
-          (monthTotals[task.assignee_id] ?? 0) + task.points;
+      if (task.skipped || !task.assignee_id) continue;
+
+      const inPeriod =
+        period === "all" ||
+        (period === "week" && task.week_start === currentWeek) ||
+        (period === "month" &&
+          task.week_start >= monthStart &&
+          task.week_start <= monthEnd);
+
+      if (!inPeriod) continue;
+
+      const entry = map[task.assignee_id];
+      if (!entry) continue;
+
+      entry.assignedPoints += task.points;
+      entry.assignedTasks += 1;
+      if (task.completed) {
+        entry.completedPoints += task.points;
+        entry.completedTasks += 1;
       }
     }
 
-    return { weeklyPoints: weekTotals, monthlyPoints: monthTotals };
-  }, [currentWeek, monthEnd, monthStart, tasks]);
+    return map;
+  }, [currentWeek, members, monthEnd, monthStart, period, tasks]);
 
-  const activeMap = period === "week" ? weeklyPoints : monthlyPoints;
-  const rows = members
-    .map((member) => ({ member, points: activeMap[member.id] ?? 0 }))
-    .sort((a, b) => b.points - a.points);
+  const rows = useMemo(
+    () =>
+      members
+        .map((member) => ({
+          member,
+          score: scoreByMember[member.id] ?? {
+            completedPoints: 0,
+            assignedPoints: 0,
+            completedTasks: 0,
+            assignedTasks: 0,
+          },
+        }))
+        .sort(
+          (a, b) =>
+            b.score.completedPoints - a.score.completedPoints ||
+            b.score.assignedPoints - a.score.assignedPoints
+        ),
+    [members, scoreByMember]
+  );
 
-  const maxPoints = Math.max(1, ...rows.map((r) => r.points));
+  const scaleMax = Math.max(
+    1,
+    ...rows.map((r) => Math.max(r.score.completedPoints, r.score.assignedPoints))
+  );
 
   return (
     <main className="px-4 pt-5 pb-6">
       <SubpageHeader title="Přehled bodů" backHref="/tasks" />
 
-      <div className="relative mb-6 grid grid-cols-2 rounded-2xl bg-bunkr-sand/60 p-1">
+      <div className="relative mb-6 grid grid-cols-3 rounded-2xl bg-bunkr-sand/60 p-1">
         <span
           aria-hidden="true"
-          className="pointer-events-none absolute top-1 bottom-1 left-1 w-[calc(50%-0.25rem)] rounded-xl bg-white shadow-xs transition-transform duration-200 ease-[cubic-bezier(0.23,1,0.32,1)]"
+          className="pointer-events-none absolute top-1 bottom-1 left-1 w-[calc((100%-0.5rem)/3)] rounded-xl bg-white shadow-xs transition-transform duration-200 ease-[cubic-bezier(0.23,1,0.32,1)]"
           style={{
-            transform: period === "month" ? "translateX(100%)" : "translateX(0)",
+            transform: `translateX(${PERIOD_META[period].index * 100}%)`,
           }}
         />
-        <button
-          type="button"
-          onClick={() => setPeriod("week")}
-          className={`relative z-10 rounded-xl py-2 text-sm font-semibold transition-colors duration-150 ${
-            period === "week" ? "text-bunkr-ink" : "text-bunkr-muted"
-          }`}
-        >
-          Týden
-        </button>
-        <button
-          type="button"
-          onClick={() => setPeriod("month")}
-          className={`relative z-10 rounded-xl py-2 text-sm font-semibold transition-colors duration-150 ${
-            period === "month" ? "text-bunkr-ink" : "text-bunkr-muted"
-          }`}
-        >
-          Měsíc
-        </button>
+        {(["week", "month", "all"] as const).map((key) => (
+          <button
+            key={key}
+            type="button"
+            onClick={() => setPeriod(key)}
+            className={`relative z-10 rounded-xl py-2 text-sm font-semibold transition-colors duration-150 ${
+              period === key ? "text-bunkr-ink" : "text-bunkr-muted"
+            }`}
+          >
+            {PERIOD_META[key].label}
+          </button>
+        ))}
       </div>
 
       <p className="mb-4 px-1 text-[11px] font-semibold tracking-wider text-bunkr-muted uppercase">
-        Přidělené body · {period === "week" ? "Tento týden" : "Tento měsíc"}
+        Splněné body · {PERIOD_META[period].heading}
       </p>
 
-      <div className="space-y-4 px-1">
-        {rows.map(({ member, points }) => {
-          const ratio = points === 0 ? 0 : Math.max(0.06, points / maxPoints);
+      <div className="bunkr-card space-y-5 p-5">
+        {rows.map(({ member, score }) => {
+          const assignedRatio =
+            score.assignedPoints === 0
+              ? 0
+              : Math.max(0.05, score.assignedPoints / scaleMax);
+          const completedRatio =
+            score.completedPoints === 0
+              ? 0
+              : Math.max(0.05, score.completedPoints / scaleMax);
+
           return (
             <div key={member.id}>
-              <div className="mb-1.5 flex items-center justify-between text-sm">
-                <span className="font-medium text-bunkr-ink">
-                  {member.name}
-                  {member.id === userId ? " (ty)" : ""}
-                </span>
-                <span className="font-semibold text-bunkr-ink">
-                  {formatPoints(points)}
+              <div className="mb-1.5 flex items-baseline justify-between gap-2 text-sm">
+                <div className="min-w-0">
+                  <span className="font-semibold text-bunkr-ink">
+                    {member.name}
+                    {member.id === userId ? " (ty)" : ""}
+                  </span>
+                  <span className="ml-2 text-xs text-bunkr-muted">
+                    {score.completedTasks}/{pluralizeCs(score.assignedTasks, "úkol", "úkoly", "úkolů")}
+                  </span>
+                </div>
+                <span className="shrink-0 text-sm">
+                  <strong className="font-bold text-bunkr-olive">
+                    {score.completedPoints}
+                  </strong>
+                  <span className="text-xs text-bunkr-muted">
+                    {" "}
+                    / {formatPoints(score.assignedPoints)}
+                  </span>
                 </span>
               </div>
-              <div className="h-2 w-full overflow-hidden rounded-full bg-bunkr-sand">
+
+              <div className="relative h-2.5 w-full overflow-hidden rounded-full bg-bunkr-sand/70">
                 <div
-                  className="h-full w-full origin-left rounded-full bg-bunkr-olive transition-transform duration-250 ease-[cubic-bezier(0.23,1,0.32,1)]"
-                  style={{ transform: `scaleX(${ratio})` }}
+                  className="absolute inset-0 origin-left rounded-full bg-bunkr-olive/25 transition-transform duration-250 ease-[cubic-bezier(0.23,1,0.32,1)]"
+                  style={{ transform: `scaleX(${assignedRatio})` }}
+                />
+                <div
+                  className="absolute inset-0 origin-left rounded-full bg-bunkr-olive transition-transform duration-250 ease-[cubic-bezier(0.23,1,0.32,1)]"
+                  style={{ transform: `scaleX(${completedRatio})` }}
                 />
               </div>
             </div>
@@ -102,10 +180,10 @@ export function TasksPointsView() {
         })}
       </div>
 
-      <p className="mt-6 px-1 text-xs leading-relaxed text-bunkr-muted">
-        Body za úkoly přidělené{" "}
-        {period === "week" ? "tento týden" : "tento měsíc"}. Cílem je, aby měl
-        každý podobně.
+      <p className="mt-4 px-1 text-xs leading-relaxed text-bunkr-muted">
+        Tmavý pruh ukazuje body za splněné úkoly, světlejší pruh celkem
+        přidělené body. Odškrtnutím nebo zrušením splnění se body okamžitě
+        přepočítají.
       </p>
     </main>
   );
